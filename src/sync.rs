@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 
 use crate::config::SyncConfig;
@@ -54,6 +55,13 @@ impl Pace {
     }
 }
 
+/// Outcome of an on-demand sync (`POST /sync`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncReport {
+    pub folders_synced: usize,
+    pub changed_folders: usize,
+}
+
 /// Published on the runtime's broadcast channel whenever a folder's index
 /// changed, so idling IMAP sessions can push updates promptly.
 #[derive(Clone, Debug)]
@@ -68,6 +76,89 @@ pub fn spawn(runtime: Arc<Runtime>, account: Arc<AccountRuntime>) -> tokio::task
     })
 }
 
+/// Poll `account`'s hot folders (Inbox, Sent, Drafts) and optionally one extra
+/// folder (named by its IMAP path, e.g. `Archive` or `Work/Subfolder`) right
+/// now, waiting until Microsoft Graph answers and the local index is updated.
+pub async fn sync_now(
+    runtime: &Runtime,
+    account: &AccountRuntime,
+    extra_folder: Option<&str>,
+) -> Result<SyncReport> {
+    let config = &runtime.config.sync;
+    let name = account.config.name.as_str();
+    let extra = extra_folder
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let mut folders = runtime.store.folders(name)?;
+    if folders.is_empty() {
+        refresh_folders(runtime, account).await?;
+        folders = runtime.store.folders(name)?;
+    } else if let Some(requested) = extra
+        && find_folder_by_imap_name(&folders, requested).is_none()
+        && refresh_folders(runtime, account).await.is_ok()
+    {
+        folders = runtime.store.folders(name)?;
+    }
+
+    let targets = target_folders(folders, extra);
+    let mut report = SyncReport::default();
+    for folder in &targets {
+        let state = runtime
+            .store
+            .sync_state(name, &folder.id)
+            .unwrap_or_default();
+        let lock = account.folder_lock(&folder.id);
+        let _guard = if state.full_sync_done {
+            lock.lock().await
+        } else {
+            // An initial full sync may be paging thousands of messages; don't
+            // block an interactive refresh behind it if it is already running.
+            match lock.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => continue,
+            }
+        };
+        let mut changed = match sync_folder(runtime, account, folder, config).await {
+            Ok(changed) => changed,
+            Err(error) => {
+                let mut state = runtime
+                    .store
+                    .sync_state(name, &folder.id)
+                    .unwrap_or_default();
+                state.last_error = Some(format!("{error:#}"));
+                let _ = runtime.store.save_sync_state(name, &folder.id, &state);
+                return Err(error);
+            }
+        };
+        account.record_synced(&folder.id, Instant::now());
+        if let Err(error) = backfill_sizes(runtime, account, folder, config).await {
+            tracing::debug!(
+                account = name,
+                folder = %folder.display_name,
+                %error,
+                "size backfill failed"
+            );
+        }
+        match refresh_pins(runtime, account, folder, config).await {
+            Ok(pins_changed) => changed |= pins_changed,
+            Err(error) => {
+                tracing::debug!(
+                    account = name,
+                    folder = %folder.display_name,
+                    %error,
+                    "pin refresh failed"
+                );
+            }
+        }
+        report.folders_synced += 1;
+        if changed {
+            report.changed_folders += 1;
+        }
+    }
+    Ok(report)
+}
+
 async fn run(runtime: Arc<Runtime>, account: Arc<AccountRuntime>) {
     let config = &runtime.config.sync;
     let name = account.config.name.as_str();
@@ -75,7 +166,6 @@ async fn run(runtime: Arc<Runtime>, account: Arc<AccountRuntime>) {
     let mut pace: watch::Receiver<Pace> = runtime.pace.subscribe();
     let mut seen_nudge = pace.borrow().sync_now;
     let mut last_folder_refresh: Option<Instant> = None;
-    let mut last_synced: HashMap<String, Instant> = HashMap::new();
     let mut last_pins: HashMap<String, Instant> = HashMap::new();
     let mut backoff = Duration::from_secs(30);
     tracing::info!(account = name, "mailbox sync started");
@@ -110,13 +200,23 @@ async fn run(runtime: Arc<Runtime>, account: Arc<AccountRuntime>) {
                 .unwrap_or_default();
             let hot = is_hot(folder);
             let interval = if hot { inbox_poll } else { folder_poll };
-            let since = last_synced.get(&folder.id).map(Instant::elapsed);
+            let since = account.last_synced(&folder.id).map(|at| at.elapsed());
+            if !is_due(state.full_sync_done, hot && nudged, since, interval) {
+                continue;
+            }
+            let lock = account.folder_lock(&folder.id);
+            let _guard = lock.lock().await;
+            let state = runtime
+                .store
+                .sync_state(name, &folder.id)
+                .unwrap_or_default();
+            let since = account.last_synced(&folder.id).map(|at| at.elapsed());
             if !is_due(state.full_sync_done, hot && nudged, since, interval) {
                 continue;
             }
             match sync_folder(&runtime, &account, folder, config).await {
-                Ok(()) => {
-                    last_synced.insert(folder.id.clone(), Instant::now());
+                Ok(_) => {
+                    account.record_synced(&folder.id, Instant::now());
                     if let Err(error) = backfill_sizes(&runtime, &account, folder, config).await {
                         tracing::debug!(account = name, folder = %folder.display_name, %error, "size backfill failed");
                     }
@@ -140,7 +240,7 @@ async fn run(runtime: Arc<Runtime>, account: Arc<AccountRuntime>) {
                     state.last_error = Some(format!("{error:#}"));
                     let _ = runtime.store.save_sync_state(name, &folder.id, &state);
                     // Retry failing folders on the next cycle rather than spinning.
-                    last_synced.insert(folder.id.clone(), Instant::now());
+                    account.record_synced(&folder.id, Instant::now());
                 }
             }
         }
@@ -204,6 +304,71 @@ fn order_folders(mut folders: Vec<StoredFolder>) -> Vec<StoredFolder> {
     folders
 }
 
+/// The IMAP mailbox path of `folder` within `stored`, matching `imap::mailboxes_from`.
+fn imap_folder_name(folder: &StoredFolder, by_id: &HashMap<&str, &StoredFolder>) -> String {
+    let leaf_name = |item: &StoredFolder| {
+        if item.special_use.as_deref() == Some("\\Inbox") {
+            "INBOX".to_owned()
+        } else {
+            item.display_name.replace('/', "-")
+        }
+    };
+    let mut path = vec![leaf_name(folder)];
+    let mut parent = folder.parent_id.as_deref().and_then(|id| by_id.get(id));
+    let mut depth = 0;
+    while let Some(ancestor) = parent {
+        path.push(leaf_name(ancestor));
+        parent = ancestor.parent_id.as_deref().and_then(|id| by_id.get(id));
+        depth += 1;
+        if depth > 64 {
+            break;
+        }
+    }
+    path.reverse();
+    path.join("/")
+}
+
+/// Look up a folder by its IMAP path (e.g. `INBOX`, `Archive`, `Work/Subfolder`),
+/// case-insensitively and ignoring a trailing `/`.
+fn find_folder_by_imap_name<'a>(
+    stored: &'a [StoredFolder],
+    name: &str,
+) -> Option<&'a StoredFolder> {
+    let wanted = name.trim().trim_end_matches('/');
+    if wanted.is_empty() {
+        return None;
+    }
+    let by_id: HashMap<&str, &StoredFolder> = stored
+        .iter()
+        .map(|folder| (folder.id.as_str(), folder))
+        .collect();
+    stored
+        .iter()
+        .find(|folder| imap_folder_name(folder, &by_id).eq_ignore_ascii_case(wanted))
+}
+
+/// The folders an on-demand sync checks: the requested extra folder first (if
+/// any and known), followed by the hot folders (`\Inbox`, `\Sent`, `\Drafts`)
+/// without duplicates.
+fn target_folders(folders: Vec<StoredFolder>, extra: Option<&str>) -> Vec<StoredFolder> {
+    let extra_id = extra
+        .and_then(|name| find_folder_by_imap_name(&folders, name))
+        .map(|folder| folder.id.clone());
+    let ordered = order_folders(folders);
+    let mut targets = Vec::new();
+    if let Some(ref id) = extra_id
+        && let Some(folder) = ordered.iter().find(|folder| &folder.id == id)
+    {
+        targets.push(folder.clone());
+    }
+    for folder in ordered {
+        if is_hot(&folder) && Some(&folder.id) != extra_id.as_ref() {
+            targets.push(folder);
+        }
+    }
+    targets
+}
+
 /// Walk the folder tree on Graph and replace the stored list.
 async fn refresh_folders(runtime: &Runtime, account: &AccountRuntime) -> Result<()> {
     let folders = fetch_folder_tree(&account.graph).await?;
@@ -244,12 +409,13 @@ pub async fn fetch_folder_tree(graph: &GraphClient) -> Result<Vec<StoredFolder>>
 }
 
 /// Run one delta round for a folder, persisting progress after every page.
+/// Returns whether any message was added, updated, or removed.
 async fn sync_folder(
     runtime: &Runtime,
     account: &AccountRuntime,
     folder: &StoredFolder,
     config: &SyncConfig,
-) -> Result<()> {
+) -> Result<bool> {
     let store = &runtime.store;
     let name = account.config.name.as_str();
     let mut state = store.sync_state(name, &folder.id)?;
@@ -261,6 +427,7 @@ async fn sync_folder(
         .unwrap_or_else(|| initial.clone());
     let mut tried_plain = false;
     let mut pages = 0usize;
+    let mut any_changed = false;
     loop {
         let page = match account
             .graph
@@ -273,6 +440,7 @@ async fn sync_folder(
                 store.clear_mailbox(name, &folder.id, false)?;
                 state = SyncState::default();
                 url = initial.clone();
+                any_changed = true;
                 notify(runtime, name, &folder.id);
                 continue;
             }
@@ -293,6 +461,7 @@ async fn sync_folder(
             .into_iter()
             .partition(|message| message.removed.is_some());
         let changed = !removed.is_empty() || !upserts.is_empty();
+        any_changed |= changed;
         if !upserts.is_empty() {
             store.upsert_messages(name, &folder.id, &upserts)?;
             state.synced_count += upserts.len() as u64;
@@ -327,7 +496,7 @@ async fn sync_folder(
                 } else if changed {
                     tracing::debug!(account = name, folder = %folder.display_name, "folder changes applied");
                 }
-                return Ok(());
+                return Ok(any_changed);
             }
             (None, None) => bail!("delta page carried neither nextLink nor deltaLink"),
         }
@@ -375,11 +544,11 @@ async fn refresh_pins(
     account: &AccountRuntime,
     folder: &StoredFolder,
     config: &SyncConfig,
-) -> Result<()> {
+) -> Result<bool> {
     let store = &runtime.store;
     let name = account.config.name.as_str();
     if !store.sync_state(name, &folder.id)?.full_sync_done {
-        return Ok(());
+        return Ok(false);
     }
     let mut pinned = Vec::new();
     let mut url = GraphClient::pinned_url(&folder.id);
@@ -397,8 +566,9 @@ async fn refresh_pins(
     if store.set_pinned_messages(name, &folder.id, &pinned)? {
         tracing::debug!(account = name, folder = %folder.display_name, pinned = pinned.len(), "pinned set changed");
         notify(runtime, name, &folder.id);
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 fn rejects_expand(error: &anyhow::Error) -> bool {
@@ -520,5 +690,32 @@ mod tests {
         assert!(!rejects_expand(&anyhow::anyhow!(
             "Microsoft Graph returned 503"
         )));
+    }
+
+    #[test]
+    fn target_folders_puts_requested_folder_first_and_deduplicates_hot_folders() {
+        let mut inbox = folder("inbox-id", Some("\\Inbox"), 100);
+        inbox.display_name = "Inbox".into();
+        let mut sent = folder("sent-id", Some("\\Sent"), 20);
+        sent.display_name = "Sent Items".into();
+        let mut work = folder("work-id", None, 10);
+        work.display_name = "Work".into();
+        let mut sub = folder("sub-id", None, 5);
+        sub.display_name = "Receipts/2026".into();
+        sub.parent_id = Some("work-id".into());
+
+        let all = vec![inbox, sent, work, sub];
+
+        let with_sub = target_folders(all.clone(), Some("work/receipts-2026/"));
+        let ids: Vec<&str> = with_sub.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["sub-id", "inbox-id", "sent-id"]);
+
+        let with_inbox = target_folders(all.clone(), Some("INBOX"));
+        let ids: Vec<&str> = with_inbox.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["inbox-id", "sent-id"]);
+
+        let with_unknown = target_folders(all, Some("NoSuchFolder"));
+        let ids: Vec<&str> = with_unknown.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["inbox-id", "sent-id"]);
     }
 }

@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use tokio::net::TcpListener;
@@ -24,6 +24,37 @@ pub struct AccountRuntime {
     /// Held while a calendar is synced or written, so a sync never stores a
     /// copy older than a write that raced it.
     pub calendar_lock: tokio::sync::Mutex<()>,
+    /// One lock per folder id so an on-demand sync and the background loop
+    /// never race on the same folder's delta link.
+    folder_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// When each folder was last synced, shared between the background loop
+    /// and on-demand `/sync` requests so a manual refresh resets the timer.
+    last_synced: Mutex<HashMap<String, Instant>>,
+}
+
+impl AccountRuntime {
+    pub(crate) fn folder_lock(&self, folder_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.folder_locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks
+            .entry(folder_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub(crate) fn last_synced(&self, folder_id: &str) -> Option<Instant> {
+        self.last_synced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(folder_id)
+            .copied()
+    }
+
+    pub(crate) fn record_synced(&self, folder_id: &str, at: Instant) {
+        self.last_synced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(folder_id.to_owned(), at);
+    }
 }
 
 pub struct Runtime {
@@ -54,6 +85,8 @@ impl Runtime {
                 graph: GraphClient::new(token_manager.clone()),
                 token_manager,
                 calendar_lock: tokio::sync::Mutex::new(()),
+                folder_locks: Mutex::new(HashMap::new()),
+                last_synced: Mutex::new(HashMap::new()),
             });
             accounts.insert(account.name.to_ascii_lowercase(), runtime.clone());
             accounts.insert(account.email.to_ascii_lowercase(), runtime.clone());
@@ -128,7 +161,10 @@ pub async fn serve(runtime: Arc<Runtime>) -> Result<()> {
         .await
         .with_context(|| format!("could not listen on {bind}:{}", photo_address.1))?;
     tracing::info!(address = %imap_listener.local_addr()?, "IMAP ready");
-    tracing::info!(address = %photo_listener.local_addr()?, "HTTP (photos, CalDAV) ready");
+    tracing::info!(
+        address = %photo_listener.local_addr()?,
+        "HTTP (photos, CalDAV, sync) ready"
+    );
     tracing::info!(address = %smtp_listener.local_addr()?, "SMTP ready");
     for account in runtime.accounts() {
         crate::sync::spawn(runtime.clone(), account.clone());
