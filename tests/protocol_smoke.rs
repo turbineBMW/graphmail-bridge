@@ -249,3 +249,67 @@ async fn photo_endpoint_requires_bridge_credentials() {
     assert!(elsewhere.starts_with("HTTP/1.1 404 "), "{elsewhere}");
     task.abort();
 }
+
+#[tokio::test]
+async fn sync_endpoint_requires_post_and_bridge_credentials() {
+    let (_temporary, runtime) = runtime();
+    // Seed one non-hot folder so POST /sync exercises the full handler without
+    // making any outbound Graph request.
+    runtime
+        .store
+        .replace_folders(
+            "work",
+            &[graphmail_bridge::store::StoredFolder {
+                id: "archive-id".into(),
+                display_name: "Archive".into(),
+                parent_id: None,
+                child_folder_count: 0,
+                total_item_count: 0,
+                unread_item_count: 0,
+                special_use: Some("\\Archive".into()),
+            }],
+        )
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(graphmail_bridge::http::serve(listener, runtime));
+
+    async fn send(address: std::net::SocketAddr, request: &str) -> String {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut stream, &mut response)
+            .await
+            .unwrap();
+        response
+    }
+
+    let anonymous = send(
+        address,
+        "POST /sync HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(anonymous.starts_with("HTTP/1.1 401 "), "{anonymous}");
+
+    let right = base64::engine::general_purpose::STANDARD.encode("me@example.com:local-secret");
+    let wrong_method = send(
+        address,
+        &format!("GET /sync HTTP/1.1\r\nAuthorization: Basic {right}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(wrong_method.starts_with("HTTP/1.1 405 "), "{wrong_method}");
+
+    let synced = send(
+        address,
+        &format!(
+            "POST /sync HTTP/1.1\r\nAuthorization: Basic {right}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(synced.starts_with("HTTP/1.1 200 "), "{synced}");
+    assert!(
+        synced.contains(r#"{"folders_synced":0,"changed_folders":0}"#),
+        "{synced}"
+    );
+    task.abort();
+}

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! The loopback HTTP server: profile photos at `/photo` and CalDAV under
-//! `/dav/`. Every request is authenticated with HTTP Basic and the bridge's
-//! own credentials (the same as IMAP).
+//! The loopback HTTP server: profile photos at `/photo`, on-demand mail sync
+//! at `POST /sync`, and CalDAV under `/dav/`. Every request is authenticated
+//! with HTTP Basic and the bridge's own credentials (the same as IMAP).
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -56,6 +56,12 @@ async fn route(request: Request<Incoming>, runtime: &Runtime, photos: &PhotoCach
     if path == "/photo" {
         return match authenticate(&request, runtime).await {
             Some(account) => photo_response(&request, &account, photos).await,
+            None => unauthorized(),
+        };
+    }
+    if path == "/sync" {
+        return match authenticate(&request, runtime).await {
+            Some(account) => sync_response(&request, runtime, &account).await,
             None => unauthorized(),
         };
     }
@@ -140,6 +146,46 @@ async fn photo_response(
         HeaderValue::from_static("max-age=86400"),
     );
     response
+}
+
+async fn sync_response(
+    request: &Request<Incoming>,
+    runtime: &Runtime,
+    account: &AccountRuntime,
+) -> HttpResponse {
+    if request.method() != Method::POST {
+        return text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    let query = request.uri().query().unwrap_or("");
+    let folder = query_value(query, "folder")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    match crate::sync::sync_now(runtime, account, folder.as_deref()).await {
+        Ok(report) => {
+            let body = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_owned());
+            let mut response = Response::new(Full::new(Bytes::from(body)));
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+        Err(error) => {
+            tracing::warn!(
+                account = %account.config.name,
+                error = format!("{error:#}"),
+                "on-demand mail sync failed"
+            );
+            let mut response = text(StatusCode::BAD_GATEWAY, "Microsoft Graph sync failed");
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+    }
 }
 
 pub fn text(status: StatusCode, body: &str) -> HttpResponse {

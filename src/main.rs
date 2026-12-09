@@ -4,6 +4,7 @@ use std::fs;
 use std::io::IsTerminal;
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -17,6 +18,7 @@ use graphmail_bridge::secrets::SecretStore;
 use graphmail_bridge::service::{Runtime, install_user_unit};
 use graphmail_bridge::setup::NewAccount;
 use graphmail_bridge::store::Store;
+use graphmail_bridge::sync::SyncReport;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -63,6 +65,14 @@ enum Commands {
     },
     /// Show how far the local message index has synced for each folder.
     SyncStatus,
+    /// Ask the running bridge daemon to sync with Microsoft Graph now.
+    Sync {
+        /// Account name or email. Optional when only one account is configured.
+        account: Option<String>,
+        /// Extra folder (IMAP path, e.g. Archive) to sync alongside Inbox, Sent, and Drafts.
+        #[arg(long)]
+        folder: Option<String>,
+    },
     /// Export a UTC window of Microsoft 365 events as JSON.
     CalendarEvents {
         /// Account name or email. Optional when only one account is configured.
@@ -134,6 +144,9 @@ async fn main() -> Result<()> {
         }
         Commands::Doctor { refresh } => doctor(&paths, refresh).await,
         Commands::SyncStatus => sync_status(&paths),
+        Commands::Sync { account, folder } => {
+            sync_now_cli(&paths, account.as_deref(), folder.as_deref()).await
+        }
         Commands::CalendarEvents {
             account,
             start,
@@ -417,6 +430,54 @@ fn sync_status(paths: &AppPaths) -> Result<()> {
     Ok(())
 }
 
+async fn sync_now_cli(
+    paths: &AppPaths,
+    account_name: Option<&str>,
+    folder: Option<&str>,
+) -> Result<()> {
+    let config = Config::load(paths)?;
+    let account = resolve_account(&config, account_name)?;
+    let secrets = SecretStore::new(config.secrets.backend, paths).load(&account.name)?;
+    let host = match config.server.bind {
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+        std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    let url = format!("http://{host}:{}/sync", config.server.photo_port);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()?;
+    let mut request = client
+        .post(&url)
+        .basic_auth(&account.email, Some(&secrets.bridge_password));
+    if let Some(folder) = folder {
+        request = request.query(&[("folder", folder)]);
+    }
+    let response = request.send().await.with_context(|| {
+        format!(
+            "could not reach graphmail-bridge at {host}:{}; is the daemon running?",
+            config.server.photo_port
+        )
+    })?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        bail!("bridge sync failed ({status}): {}", body.trim());
+    }
+    let report: SyncReport = response.json().await.unwrap_or_default();
+    if report.changed_folders > 0 {
+        println!(
+            "Synced {}: {} folder(s) checked, {} updated.",
+            account.name, report.folders_synced, report.changed_folders
+        );
+    } else {
+        println!(
+            "Synced {}: {} folder(s) checked, no changes.",
+            account.name, report.folders_synced
+        );
+    }
+    Ok(())
+}
+
 fn print_client_config(paths: &AppPaths, account_name: Option<&str>) -> Result<()> {
     let config = Config::load(paths)?;
     let account = resolve_account(&config, account_name)?;
@@ -428,6 +489,7 @@ fn print_client_config(paths: &AppPaths, account_name: Option<&str>) -> Result<(
          IMAP:     127.0.0.1:{}  Security: None\n\
          SMTP:     127.0.0.1:{}  Security: None  Authentication: Password\n\
          Photos:   http://127.0.0.1:{port}/photo?address=<email>  (HTTP Basic, same credentials)\n\
+         Sync:     POST http://127.0.0.1:{port}/sync[?folder=<imap-name>]  (same credentials, or `graphmail-bridge sync`)\n\
          CalDAV:   http://127.0.0.1:{port}/dav/  (same credentials; `graphmail-bridge eds-setup` registers it with GNOME)",
         account.email,
         secrets.bridge_password,
